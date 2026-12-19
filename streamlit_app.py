@@ -24,6 +24,7 @@ def save_session(token):
     st.session_state.access_token = token
     st.session_state.browser_command = {"id": secrets.token_hex(12), "op": "store" if token else "clear"}
     st.session_state.pop("last_edit", None)
+    st.session_state.pop("weekly_claim", None)
 
 
 def verified_user(token, key, accounts):
@@ -128,5 +129,9 @@ def dashboard():
         st.warning("Connecting to your dashboard. This page will retry automatically.")
 
 
-dashboard()
+if viewer == "planner" and st.query_params.get("weekly") == "1":
+    from weekly_import import panel
+    panel(connect, viewer)
+else:
+    dashboard()
 st.button("Sign Out", on_click=save_session, args=(None,))
