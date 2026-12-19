@@ -76,14 +76,20 @@ def status(row, week):
     published=row["published"]
     if published and published["week"]==week.isoformat():
         store=published["store"]
+        expected=published.get("expected")
         count=len(store["products"])
         if (store["source"]!="heb" or not matching_id(store["store_id"]) or not count
+                or not isinstance(store["products"],dict) or not isinstance(store["offers"],list)
+                or type(expected) is not int or count>expected
                 or store["observed"]!=(week-timedelta(days=2)).isoformat()
                 or row["week"]!=published["week"] or row["status"]!="published"):
             return "Catalog verification failed",None
-        return "Published",(store["store_id"],store["observed"],count,published["expected"],len(store["offers"]))
+        state="Published" if count==expected else "Partial catalog"
+        return state,(store["store_id"],store["observed"],count,expected,len(store["offers"]))
     if row["week"]!=week.isoformat():
         return "No handoff",None
+    if row["status"]=="published":
+        return "Catalog verification failed",None
     return {"available":"Available","collecting":"Collecting","staged":"Staged",
             "unverified":"Prior visit unverified. A repeat visit is blocked."}.get(row["status"],"Visit reserved"),None
 
@@ -130,7 +136,12 @@ def panel(repo, viewer):
         st.subheader(state)
         if details:
             store, observed, count, expected, offers = details
-            st.success(f"Store {store} · Observed {observed} · {count}/{expected} products · {offers} offers")
+            show = st.success if state == "Published" else st.warning
+            show(f"Store {store} · Observed {observed} · {count}/{expected} products · {offers} offers")
+        if state == "Partial catalog":
+            st.info("Only verified items are available. Do not repeat this week's visit.")
+        if state == "Catalog verification failed":
+            st.error("Check the weekly job before using this catalog. Do not repeat the visit.")
         if state == "Available" and st.button("Claim Available Handoff"):
             receipt = claim(repo,week)
             if receipt:

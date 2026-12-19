@@ -50,6 +50,27 @@ class Tests(unittest.TestCase):
         panel(repo,"other")
         repo.index.assert_not_called()
 
+    def test_completed_visits_require_complete_coverage_for_success(self):
+        row=self.repo.data["weekly.json"]
+        store={**RAW,"source":"heb","offers":[]}
+        row.update(status="published",published={"week":WEEK.isoformat(),"store":store})
+        with patch("weekly_import.matching_id",side_effect=lambda n:n==999):
+            for expected,label in ((None,"Catalog verification failed"), (0,"Catalog verification failed"),
+                                   (True,"Catalog verification failed"), (2,"Partial catalog"), (1,"Published")):
+                row["published"]["expected"]=expected
+                state,details=status(row,WEEK)
+                self.assertEqual(state,label)
+                self.assertIsNone(claim(self.repo,WEEK))
+                if label in ("Published","Partial catalog"):
+                    self.assertEqual(details,(999,"2027-01-02",1,expected,0))
+                else:
+                    self.assertIsNone(details)
+            store["observed"]="2026-12-26"
+            self.assertEqual(status(row,WEEK),("Catalog verification failed",None))
+            row["published"]=None
+            self.assertEqual(status(row,WEEK),("Catalog verification failed",None))
+        self.assertEqual(self.repo.version,0)
+
     def test_claim_and_stage_once(self):
         sha,bindings=claim(self.repo,WEEK)
         self.assertIsNone(claim(self.repo,WEEK))
