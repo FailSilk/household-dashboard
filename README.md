@@ -1,5 +1,5 @@
 # Household dashboard
 
-Public Streamlit entry point for a password-protected dashboard. The server checks a signed session before reading the private interface, application data, or saved state from Postgres. Configure the connection and household accounts in Streamlit's app secrets.
+The Streamlit entry point authenticates household members before fetching any private files. Keep the existing accounts table in Streamlit Secrets. Add a separate `[github]` table with `repository` set to the private owner/repository and `token` set to a fine-grained token for that repository with Contents read and write. Never put credentials or household data in this public project.
 
-The optional `?weekly=1` view uses the same household sign-in. It only opens for the planner on Saturdays. It shows the status of the upcoming week, allows a single pending handoff to be claimed, and accepts the corresponding observations only from that session. It cannot create or reset a visit, change a plan, or publish a catalog. The private worker reconciles the observations before publication. Keep the session open until staging succeeds.
+The private repository's `household-data` branch holds the interface, shared state and weekly catalog. Stale edits are rejected. The planner can use `?weekly=1` on Saturdays and `?backup=1` for private JSON export or initial import. The public code has no store collector or database connection.

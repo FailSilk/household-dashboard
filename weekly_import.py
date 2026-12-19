@@ -1,5 +1,6 @@
 """A small, authenticated import screen. It has no menu or release writes."""
 from datetime import datetime, timedelta
+from github_store import StorageError
 import hashlib
 import json
 import re
@@ -63,54 +64,59 @@ def validate(raw, week, bindings):
             raise ValueError("Coupon mismatch")
 
 
-def status(db, week):
-    # Never send the household state, recipe library or release body to this page.
-    result = db.execute("""SELECT r.catalog#>>'{store,source}', r.catalog#>>'{store,store_id}',
-            r.catalog#>>'{store,observed}', (SELECT count(*) FROM jsonb_object_keys(r.catalog#>'{store,products}')),
-            jsonb_array_length(r.catalog#>'{store,offers}'),
-            (r.catalog->'store')=(d.body::jsonb#>'{data,store}')
-            FROM family_weekly_runs r LEFT JOIN dashboard_release d ON d.id=1
-            WHERE r.week=%s AND r.source='heb'""", (week,)).fetchone()
-    if result:
-        source, store, observed, products, offers, live = result
-        if (source, observed, live) != ("heb", (week-timedelta(days=2)).isoformat(), True) or not products or not store or not matching_id(store):
-            return "Catalog verification failed", None
-        return "Published", (store, observed, products, offers)
-    row = db.execute("""SELECT backup_state FROM family_heb_visits WHERE week=%s""", (week,)).fetchone()
-    if not row:
-        return "No handoff", None
-    return {"available":"Available", "collecting":"Collecting", "staged":"Staged"}.get(row[0],"Visit reserved"), None
+def current(repo):
+    sha=repo.index()["weekly.json"]
+    row=repo.blob(sha)
+    if row["schema"]!=1:
+        raise ValueError("Invalid ledger")
+    return sha,row
 
 
-def claim(db, week):
-    if week != saturday():
-        raise ValueError("Week changed")
-    row = db.execute("""UPDATE family_heb_visits SET backup_state='collecting'
-        WHERE week=%s AND backup_state='available'
-        AND NOT EXISTS (SELECT 1 FROM family_weekly_runs WHERE week=%s AND source='heb')
-        RETURNING observations->'bindings'""", (week, week)).fetchone()
-    if not row:
+def status(row, week):
+    published=row["published"]
+    if published and published["week"]==week.isoformat():
+        store=published["store"]
+        count=len(store["products"])
+        if (store["source"]!="heb" or not matching_id(store["store_id"]) or not count
+                or store["observed"]!=(week-timedelta(days=2)).isoformat()
+                or row["week"]!=published["week"] or row["status"]!="published"):
+            return "Catalog verification failed",None
+        return "Published",(store["store_id"],store["observed"],count,published["expected"],len(store["offers"]))
+    if row["week"]!=week.isoformat():
+        return "No handoff",None
+    return {"available":"Available","collecting":"Collecting","staged":"Staged",
+            "unverified":"Prior visit unverified. A repeat visit is blocked."}.get(row["status"],"Visit reserved"),None
+
+
+def claim(repo, week):
+    sha,row=current(repo)
+    if week!=saturday() or status(row,week)[0]!="Available":
         return None
-    # Validate inside the transaction, so an invalid mapping cancels the claim.
-    pin_map(row[0])
-    return row[0]
+    pin_map(row["bindings"])
+    saved=repo.put("weekly.json",sha,{**row,"status":"collecting"})
+    if repo.blob(saved)!={**row,"status":"collecting"}:
+        raise StorageError("Claim unconfirmed")
+    return saved,row["bindings"]
 
 
-def stage(db, week, bindings, payload):
-    if week != saturday() or len(payload.encode()) > 4_000_000:
-        raise ValueError("Wrong week or size")
-    raw = json.loads(payload)
-    validate(raw, week, bindings)
-    return db.execute("""UPDATE family_heb_visits SET observations=%s::jsonb, backup_state='staged'
-        WHERE week=%s AND backup_state='collecting' AND observations->'bindings'=%s::jsonb
-        AND NOT EXISTS (SELECT 1 FROM family_weekly_runs WHERE week=%s AND source='heb')
-        RETURNING week""", (json.dumps(raw,allow_nan=False), week, json.dumps(bindings), week)).fetchone() is not None
+def stage(repo,week,claim_sha,bindings,payload):
+    sha,row=current(repo)
+    if (week!=saturday() or sha!=claim_sha or status(row,week)[0]!="Collecting"
+            or row.get("bindings")!=bindings or len(payload.encode())>4_000_000):
+        return False
+    raw=json.loads(payload)
+    validate(raw,week,bindings)
+    if set(raw) - {"store_id","store","channel","observed","publication","ad_labels","ad_count",
+                    "index_count","coupons","recipes","products"}:
+        raise ValueError("Unexpected fields")
+    staged={"schema":1,"week":row["week"],"status":"staged","observations":raw,"published":row["published"]}
+    saved=repo.put("weekly.json",sha,staged)
+    return repo.blob(saved)==staged
 
 
-def panel(connect, viewer):
+def panel(repo, viewer):
     if viewer != "planner":
         return
-    import psycopg
     import streamlit as st
     st.title("Saturday Refresh")
     try:
@@ -120,21 +126,19 @@ def panel(connect, viewer):
         return
     st.caption(f"Week of {week} · Central time")
     try:
-        with connect() as db:
-            state, details = status(db, week)
+        state, details = status(current(repo)[1], week)
         st.subheader(state)
         if details:
-            store, observed, count, offers = details
-            st.success(f"Store {store} · Observed {observed} · {count} products · {offers} offers")
+            store, observed, count, expected, offers = details
+            st.success(f"Store {store} · Observed {observed} · {count}/{expected} products · {offers} offers")
         if state == "Available" and st.button("Claim Available Handoff"):
-            with connect() as db:
-                pins = claim(db, week)
-            if pins:
-                st.session_state.weekly_claim = (viewer, week, pins)
+            receipt = claim(repo,week)
+            if receipt:
+                st.session_state.weekly_claim = (viewer,week,*receipt)
             st.rerun()
         active = st.session_state.get("weekly_claim")
         if state == "Collecting" and active and active[:2] == (viewer, week):
-            pins = active[2]
+            claim_sha, pins = active[2:]
             st.success(f"Claim confirmed for {week} · {len(pins)} pinned products")
             with st.expander("Pinned Products"):
                 st.code(json.dumps({k:[p["url"],p["pack_label"]] for k,p in pins.items()}), language=None)
@@ -142,8 +146,7 @@ def panel(connect, viewer):
                 payload = st.text_area("Verified observations (JSON)", height=175, max_chars=4000000)
                 submit = st.form_submit_button("Stage Verified Observations")
             if submit:
-                with connect() as db:
-                    accepted = stage(db, week, pins, payload)
+                accepted = stage(repo, week, claim_sha, pins, payload)
                 if accepted:
                     st.session_state.pop("weekly_claim", None)
                     st.rerun()
@@ -154,7 +157,7 @@ def panel(connect, viewer):
         if state == "Staged":
             st.info("Waiting for the weekly worker to verify the catalog.")
         st.button("Refresh Status")
-    except psycopg.Error:
+    except StorageError:
         st.warning("Weekly storage is unavailable. No new collection should start.")
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
         st.error("Import rejected. Check the date, store, pinned products and observation format.")

@@ -2,15 +2,13 @@
 import hashlib
 import hmac
 import json
-import logging
 import secrets
-import ssl
 import time
 from pathlib import Path
 
 import jwt
-import psycopg
-from psycopg.types.json import Jsonb
+from github_store import GitStore, StorageError
+from household import visible, save, restore
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -38,19 +36,9 @@ def verified_user(token, key, accounts):
     return claims["sub"] if claims["sub"] in accounts else None
 
 
-def connect():
-    return psycopg.connect(st.secrets["DATABASE_URL"], sslmode="verify-full",
-                           sslrootcert=ssl.get_default_verify_paths().cafile,
-                           connect_timeout=10, prepare_threshold=None)
-
-
-@st.cache_data(max_entries=2, show_spinner=False)
-def load_release(digest):
-    with connect() as db:
-        row = db.execute("SELECT body FROM dashboard_release WHERE id = 1 AND digest = %s", (digest,)).fetchone()
-        if row is None:
-            st.rerun()
-        return json.loads(row[0])
+@st.cache_data(max_entries=16, show_spinner=False)
+def load_blob(repository, sha, _repo):
+    return _repo.blob(sha)
 
 
 def authenticate():
@@ -96,42 +84,78 @@ st.markdown("""<style>[data-testid="stMainBlockContainer"]{max-width:1200px;padd
 view = components.declare_component("private_dashboard", path=str(Path(__file__).parent / "bridge"))
 
 
-@st.fragment(run_every=12)
+try:
+    settings = st.secrets["github"]
+    repo = GitStore(settings["repository"],settings["token"])
+except (KeyError, TypeError, StorageError, FileNotFoundError):
+    st.info("The private GitHub connection needs to be set up in Streamlit Secrets." if viewer=="planner"
+            else "The dashboard is temporarily unavailable.")
+    st.button("Sign Out", on_click=save_session, args=(None,))
+    st.stop()
+
+
+@st.fragment(run_every=15)
 def dashboard():
     if verified_user(st.session_state.get("access_token"), signing_key, accounts) != viewer:
         st.rerun()
     try:
-        with connect() as db:
-            revision, state, digest = db.execute(
-                """SELECT household.revision, household.state, release.digest
-                   FROM dashboard_read(%s) AS household CROSS JOIN dashboard_release AS release
-                   WHERE release.id = 1""", (viewer,)).fetchone()
-        release = load_release(digest)
+        index = repo.index()
+        def read(path):
+            return load_blob(repo.repository,index[path],repo)
+        doc = read("state.json")
+        state = visible(doc,viewer)
+        release = read("app.json")
+        weekly = read("weekly.json")
+        latest = weekly["published"]
+        data = release["data"]
+        if latest:
+            if latest["store"]["store_id"] != data["store"]["store_id"] or latest["store"]["source"] != "heb":
+                raise ValueError("Wrong catalog")
+            data["store"] = latest["store"]
+            data["recipes"].extend(latest["recipes"])
+        else:
+            st.caption("No verified store prices yet. You can still plan dinners.")
         last = st.session_state.get("last_edit", {})
-        edit = view(assets=release["assets"], data=release["data"], state=state, version=revision,
-                    ack=last.get("id"), conflict=last.get("conflict", False), key=f"dashboard_{digest}", default=None)
+        catalog_id = latest["week"] if latest else "initial"
+        edit = view(assets=release["assets"], data=data, state=state, version=doc["revision"],
+                    ack=last.get("id"), conflict=last.get("conflict",False),
+                    key=f"dashboard_{index['app.json']}_{catalog_id}", default=None)
         if edit and edit.get("id") != last.get("id"):
-            try:
-                with connect() as db:
-                    result = db.execute("SELECT dashboard_save(%s, %s, %s, %s)",
-                                        (viewer, edit["version"], edit["id"], Jsonb(edit["state"]))).fetchone()[0]
-            except psycopg.DataError as error:
-                # Acknowledge rejected writes so the component releases its pending edit.
-                # Log the SQLSTATE only. Submitted records can include private user data.
-                logging.getLogger(__name__).warning("Dashboard edit rejected (SQLSTATE %s)", error.sqlstate)
-                result = "rejected"
-            st.session_state.last_edit = {"id": edit["id"], "conflict": result == "conflict",
-                                          "rejected": result == "rejected"}
+            result = save(repo,index["state.json"],doc,viewer,edit)
+            st.session_state.last_edit = {"id":edit["id"],"conflict":result=="conflict","rejected":result=="rejected"}
             st.rerun()
         if last.get("rejected"):
             st.error("Your last change could not be saved. Your saved dashboard is open. You can try again.")
-    except (psycopg.Error, IndexError, KeyError, TypeError):
-        st.warning("Connecting to your dashboard. This page will retry automatically.")
+    except (StorageError, KeyError, ValueError, TypeError, AttributeError):
+        st.warning("Waiting for the private GitHub files. Keep this page open while it reconnects.")
+
+
+def backups():
+    st.title("Household Backup")
+    try:
+        sha = repo.index()["state.json"]
+        doc = repo.blob(sha)
+        if doc["state"] is not None:
+            st.download_button("Download Household Backup",json.dumps(doc["state"],ensure_ascii=False),
+                               file_name="household.json",mime="application/json")
+            st.caption("An existing household cannot be replaced from this screen.")
+        elif doc["revision"] == 0:
+            st.info("Optional. Import a household JSON export before the first save. Do not upload credentials.")
+            file = st.file_uploader("Household JSON",type=["json"])
+            if file and st.button("Import Saved Household"):
+                if file.size > 7_000_000:
+                    raise ValueError("Export too large")
+                restore(repo,sha,doc,file.getvalue())
+                st.rerun()
+    except (StorageError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        st.warning("Unable to load or restore this household. Check the private connection and export format.")
 
 
 if viewer == "planner" and st.query_params.get("weekly") == "1":
     from weekly_import import panel
-    panel(connect, viewer)
+    panel(repo,viewer)
+elif viewer == "planner" and st.query_params.get("backup") == "1":
+    backups()
 else:
     dashboard()
 st.button("Sign Out", on_click=save_session, args=(None,))
