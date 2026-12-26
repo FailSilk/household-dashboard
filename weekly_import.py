@@ -78,13 +78,18 @@ def status(row, week):
         store=published["store"]
         expected=published.get("expected")
         count=len(store["products"])
-        if (store["source"]!="heb" or not matching_id(store["store_id"]) or not count
+        if (store["source"]!="heb" or not matching_id(store["store_id"]) or (not count and store.get("flyer_version") != 4)
                 or not isinstance(store["products"],dict) or not isinstance(store["offers"],list)
                 or type(expected) is not int or count>expected
                 or store["observed"]!=(week-timedelta(days=2)).isoformat()
                 or row["week"]!=published["week"] or row["status"]!="published"):
             return "Catalog verification failed",None
         state="Published" if count==expected else "Partial catalog"
+        if store.get("flyer_version") == 4:
+            review = store.get("recipe_review", {})
+            plan = review.get("check", {}).get("planned", {})
+            if plan.get("slots") == 7:
+                state = "Published" if plan.get("dinners") == 7 and not review.get("gaps") else "Partial menu"
         return state,(store["store_id"],store["observed"],count,expected,len(store["offers"]))
     if row["week"]!=week.isoformat():
         return "No handoff",None
@@ -138,8 +143,10 @@ def panel(repo, viewer):
             store, observed, count, expected, offers = details
             show = st.success if state == "Published" else st.warning
             show(f"Store {store} · Observed {observed} · {count}/{expected} products · {offers} offers")
+        if state == "Partial menu":
+            st.info("Review the dinner suggestions and open days. Do not repeat this week's visit.")
         if state == "Partial catalog":
-            st.info("Only verified items are available. Do not repeat this week's visit.")
+            st.info("Some prices are unavailable. Recipes and lists can still be used. Do not repeat this week's visit.")
         if state == "Catalog verification failed":
             st.error("Check the weekly job before using this catalog. Do not repeat the visit.")
         if state == "Available" and st.button("Claim Available Handoff"):

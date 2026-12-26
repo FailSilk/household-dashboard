@@ -6,6 +6,10 @@ import json
 from github_store import Conflict, StorageError
 
 
+LEGACY_DAYS = {"0", "1", "3", "5", "6"}
+ALL_DAYS = {str(day) for day in range(7)}
+
+
 def validate(state):
     if not isinstance(state,dict) or state.get("schema") != 1 or not isinstance(state.get("weeks"),dict):
         raise ValueError("Expected a household export")
@@ -13,8 +17,17 @@ def validate(state):
     if profile["extra"] not in (2,3) or profile["dinner"] not in range(2,9):
         raise ValueError("Invalid portions")
     for key, week in state["weeks"].items():
-        if date.fromisoformat(key).weekday() != 0 or set(week["plan"]) != {"0","1","3","5","6"}:
+        if date.fromisoformat(key).weekday() != 0 or not isinstance(week["plan"], dict) or set(week["plan"]) not in (LEGACY_DAYS, ALL_DAYS):
             raise ValueError("Invalid dinner week")
+        skips = week.get("skipped", {})
+        if not isinstance(skips, dict) or any(
+            d not in week["plan"] or flag is not True or week["plan"][d] is not None
+            or week.get("approved", {}).get(d) for d, flag in skips.items()
+        ):
+            raise ValueError("Invalid skipped day")
+        if (set(week["plan"]) == ALL_DAYS and week.get("phase") in ("locked", "published")
+                and any(not meal and d not in skips for d, meal in week["plan"].items())):
+            raise ValueError("Unresolved dinner")
         if any(v not in (2,3) for v in week.get("extra",{}).values()):
             raise ValueError("Invalid leftovers")
     json.dumps(state, allow_nan=False)
@@ -38,7 +51,7 @@ def saved_plan_changed(prior, incoming):
         if old.get("phase") not in ("locked","published") and not old.get("published"):
             continue
         new = incoming["weeks"][key]
-        if new["plan"] != old["plan"]:
+        if new["plan"] != old["plan"] or new.get("skipped", {}) != old.get("skipped", {}):
             return True
         if new.get("phase") not in ("locked","published"):
             if not (new.get("phase") == "draft" and new.get("reopened") is True

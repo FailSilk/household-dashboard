@@ -71,6 +71,18 @@ class Tests(unittest.TestCase):
             self.assertEqual(status(row,WEEK),("Catalog verification failed",None))
         self.assertEqual(self.repo.version,0)
 
+    def test_seven_dinners_independent_of_price_coverage(self):
+        row=self.repo.data["weekly.json"]
+        plan={"slots":7,"dinners":7,"pending":7,"priced":0}
+        store={**RAW,"source":"heb","offers":[],"flyer_version":4,"products":{},
+               "recipe_review":{"check":{"planned":plan},"gaps":[]}}
+        row.update(status="published",published={"week":WEEK.isoformat(),"store":store,"expected":4})
+        with patch("weekly_import.matching_id",side_effect=lambda n:n==999):
+            self.assertEqual(status(row,WEEK)[0],"Published")
+            plan["dinners"]=6
+            self.assertEqual(status(row,WEEK)[0],"Partial menu")
+            self.assertIsNone(claim(self.repo,WEEK))
+
     def test_claim_and_stage_once(self):
         sha,bindings=claim(self.repo,WEEK)
         self.assertIsNone(claim(self.repo,WEEK))
