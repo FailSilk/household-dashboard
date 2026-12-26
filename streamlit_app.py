@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import jwt
+import recipe_link
 from github_store import GitStore, StorageError
 from household import visible, save, restore
 import streamlit as st
@@ -23,6 +24,7 @@ def save_session(token):
     st.session_state.browser_command = {"id": secrets.token_hex(12), "op": "store" if token else "clear"}
     st.session_state.pop("last_edit", None)
     st.session_state.pop("weekly_claim", None)
+    st.session_state.pop("recipe_preview", None)
 
 
 def verified_user(token, key, accounts):
@@ -117,10 +119,24 @@ def dashboard():
             st.caption("No verified store prices yet. You can still plan dinners.")
         last = st.session_state.get("last_edit", {})
         catalog_id = latest["week"] if latest else "initial"
+        preview = st.session_state.get("recipe_preview", {})
         edit = view(assets=release["assets"], data=data, state=state, version=doc["revision"],
+                    recipePreview=preview, lookupEnabled=True, rejected=last.get("rejected",False),
                     ack=last.get("id"), conflict=last.get("conflict",False),
                     key=f"dashboard_{index['app.json']}_{catalog_id}", default=None)
-        if edit and edit.get("id") != last.get("id"):
+        if edit and edit.get("op") == "recipeLookup":
+            # A link preview is an explicit, transient read. Polling the same
+            # widget id never requests the page again or writes to GitHub.
+            request_id = edit.get("id")
+            if isinstance(request_id, str) and 5 <= len(request_id) <= 100 and request_id != preview.get("id"):
+                try:
+                    card = recipe_link.lookup(edit.get("url"))
+                except ValueError:
+                    card = None
+                st.session_state.recipe_preview = {"id": request_id, "recipe": card}
+                st.rerun()
+        elif edit and edit.get("id") != last.get("id"):
+            st.session_state.pop("recipe_preview", None)
             result = save(repo,index["state.json"],doc,viewer,edit)
             st.session_state.last_edit = {"id":edit["id"],"conflict":result=="conflict","rejected":result=="rejected"}
             st.rerun()

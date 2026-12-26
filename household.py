@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import date
 import json
+import re
 
 from github_store import Conflict, StorageError
 
@@ -10,9 +11,52 @@ LEGACY_DAYS = {"0", "1", "3", "5", "6"}
 ALL_DAYS = {str(day) for day in range(7)}
 
 
+PROTEINS = {"chicken", "beef", "turkey", "duck", "lamb", "sausage", "pork", "shrimp",
+            "fish", "shellfish", "vegetarian", "other"}
+
+
+def validate_recipes(recipes):
+    """Only the original ingredient and instruction lines are shared. No HTML, scripts or retail fields."""
+    if not isinstance(recipes, list):
+        raise ValueError("Invalid recipes")
+    ids, titles, links = set(), set(), set()
+    fields = {"id", "title", "url", "servings", "active", "total", "protein", "ingredients", "steps"}
+    for row in recipes:
+        if not isinstance(row, dict) or set(row) != fields or not re.fullmatch(
+                r"family-[a-z0-9-]{6,80}", row["id"]) or row["id"] in ids:
+            raise ValueError("Invalid recipe")
+        ids.add(row["id"])
+        title, url = row["title"], row["url"]
+        if (not isinstance(title, str) or not title.strip() or len(title) > 160 or title.strip().casefold() in titles
+                or row["protein"] not in PROTEINS or type(row["servings"]) is not int or not 1 <= row["servings"] <= 100):
+            raise ValueError("Invalid recipe details")
+        titles.add(title.strip().casefold())
+        if not isinstance(url, str) or (url and (
+                len(url) > 2048 or not re.fullmatch(r"https://[a-z0-9.-]+\.[a-z]{2,63}/[^\s?#\\]*", url)
+                or url in links)):
+            raise ValueError("Invalid or repeated source")
+        if url:
+            links.add(url)
+        for key, minimum in (("active", 0), ("total", 1)):
+            if row[key] is not None and (type(row[key]) is not int or not minimum <= row[key] <= 10080):
+                raise ValueError("Invalid duration")
+        if row["total"] and (row["active"] or 0) > row["total"]:
+            raise ValueError("Invalid timing")
+        length = 0
+        for field, limit in (("ingredients", 300), ("steps", 1600)):
+            lines = row[field]
+            if (not isinstance(lines, list) or not 1 <= len(lines) <= 80 or any(
+                    not isinstance(line, str) or not line.strip() or len(line) > limit for line in lines)):
+                raise ValueError("Invalid recipe lines")
+            length += sum(map(len, lines))
+        if length > 30000:
+            raise ValueError("Recipe too long")
+
+
 def validate(state):
     if not isinstance(state,dict) or state.get("schema") != 1 or not isinstance(state.get("weeks"),dict):
         raise ValueError("Expected a household export")
+    validate_recipes(state.get("personalRecipes", []))
     profile = state["profile"]
     if profile["extra"] not in (2,3) or profile["dinner"] not in range(2,9):
         raise ValueError("Invalid portions")
@@ -68,15 +112,25 @@ def save(repo, sha, doc, viewer, edit):
         return "already-saved"
     if doc["revision"] != edit["version"]:
         return "conflict"
-    state = deepcopy(edit["state"])
     try:
-        validate(state)
         prior = doc["state"] or {}
+        if edit.get("op") == "addRecipe":
+            # Add only the reviewed card to the shared library. Never persist
+            # speculative planner changes from the browser during an import.
+            state = deepcopy(prior or edit["initial"])
+            state.setdefault("personalRecipes", []).append(deepcopy(edit["recipe"]))
+            validate(state)
+        else:
+            state = deepcopy(edit["state"])
+            validate(state)
+            if state.get("personalRecipes", []) != prior.get("personalRecipes", []):
+                return "conflict"
         if saved_plan_changed(prior, state):
             return "conflict"
-        profile = state["profile"]
-        profile["giftSeenBy"] = {**prior.get("profile",{}).get("giftSeenBy",{}),
-                                 viewer:profile.get("giftSeen") is True}
+        if edit.get("op") != "addRecipe" or not prior:
+            profile = state["profile"]
+            profile["giftSeenBy"] = {**prior.get("profile",{}).get("giftSeenBy",{}),
+                                     viewer:profile.get("giftSeen") is True}
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return "rejected"
     new = {"schema":1, "revision":doc["revision"]+1, "state":state, "edits":[*doc["edits"][-255:],key]}
@@ -99,6 +153,6 @@ def restore(repo, sha, doc, raw):
     if isinstance(state,str):
         state=json.loads(state)
     validate(state)
-    if set(state) - {"schema","profile","weeks"}:
+    if set(state) - {"schema","profile","weeks","personalRecipes"}:
         raise ValueError("Unexpected export fields")
     repo.put("state.json",sha,{"schema":1,"revision":1,"state":state,"edits":[]})
